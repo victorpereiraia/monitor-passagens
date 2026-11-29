@@ -57,7 +57,7 @@ if (destinoOverride) {
   destinoSufixo = `[${destinoOverride}] `;
 }
 
-const PAUSA_RETRY_MS = 10_000;
+const PAUSA_RETRY_MS = 3_000;
 const PAUSA_BLOQUEIO_MS = 3 * 60_000;
 const MAX_PAUSAS_BLOQUEIO = 2;
 
@@ -135,7 +135,7 @@ function montarQuery(combo, passageiros) {
   });
 }
 
-/** Busca com até 2 novas tentativas após falha (10 s entre tentativas). */
+/** Busca com até 2 novas tentativas após falha (3 s entre tentativas). */
 async function buscarComRetry(query, rotulo) {
   const maxTentativas = 3;
   let ultimoErro;
@@ -781,6 +781,47 @@ for (let i = 0; i < combinacoes.length; i++) {
   }
 }
 
+// Repescagem: a API às vezes devolve resposta sem voos de forma passageira;
+// refazer as datas que falharam no fim da varredura recupera parte delas.
+let recuperadasRepescagem = 0;
+if (erros.length > 0 && !interrompidoPorFalhas && !modoTeste) {
+  const pendentes = erros.splice(0, erros.length);
+  console.log(`
+↻ Repescagem: refazendo ${pendentes.length} data(s) que falharam...
+`);
+  for (let j = 0; j < pendentes.length; j++) {
+    const { combo } = pendentes[j];
+    const rotulo = `${combo.origem}→${combo.destino} ida ${combo.dataIda}`;
+    console.log(`[repescagem ${j + 1}/${pendentes.length}] Buscando ${rotulo}...`);
+    await sleep(CONFIG.pausaMs);
+
+    const query = montarQuery(
+      combo,
+      criarPassageiros({
+        adultos: CONFIG.adultos,
+        criancas: CONFIG.criancas,
+        bebes: CONFIG.bebes,
+      }),
+    );
+
+    // Cada data já conta como uma falha da varredura; buscarComRetry soma outra
+    // (se falhar) ou um sucesso, então desconta a falha original aqui.
+    buscasFalha -= 1;
+    try {
+      const results = await buscarComRetry(query, rotulo);
+      recuperadasRepescagem += 1;
+      const opcoes = voosParaOpcoes(combo, results, tipoPreco);
+      todasOpcoes.push(...opcoes);
+      console.log(`  → ${results.length} voos (${opcoes.length} opções válidas)`);
+    } catch (err) {
+      erros.push({ combo, erro: `${err.name}: ${err.message}` });
+      console.log(`  → ERRO (mantido): ${err.name}: ${err.message}`);
+    }
+  }
+  console.log(`
+Repescagem: ${recuperadasRepescagem}/${pendentes.length} data(s) recuperada(s).`);
+}
+
 let sanidade = { suspeitas: 0, corrigidas: 0, confirmadas: 0 };
 if (todasOpcoes.length > 0 && !modoTeste) {
   const { opcoes: revalidadas, ...contagens } = await revalidarQuedasSuspeitas(todasOpcoes);
@@ -795,6 +836,7 @@ imprimirTabelaTop10(todasOpcoes);
 console.log("\n=== Resumo ===");
 console.log(`  Buscas com sucesso: ${buscasOk}`);
 console.log(`  Buscas com falha:   ${buscasFalha}`);
+console.log(`  Recuperadas na repescagem: ${recuperadasRepescagem}`);
 console.log(`  Tempo total:        ${tempoTotalSeg}s`);
 console.log(`  Opções válidas:     ${todasOpcoes.length}`);
 console.log(`  Opções descartadas por preço inválido: ${opcoesDescartadasTotal}`);
