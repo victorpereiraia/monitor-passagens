@@ -11,6 +11,8 @@ const CONFIG = {
   ultimaSaida: "2027-02-01",
   passoDias: 1,
   duracaoDias: 14,
+  /** Duração máxima de cada trecho (ida e volta), contando conexões. */
+  duracaoMaxTrechoHoras: 14,
   adultos: 4,
   criancas: 0,
   bebes: 0,
@@ -64,6 +66,7 @@ const MAX_PAUSAS_BLOQUEIO = 2;
 let buscasOk = 0;
 let buscasFalha = 0;
 let opcoesDescartadasTotal = 0;
+let opcoesLongasTotal = 0;
 let falhasSeguidas = 0;
 let interrompidoPorFalhas = false;
 let pausasPorBloqueio = 0;
@@ -180,6 +183,24 @@ function contarParadas(segments, destino) {
   return paradasIda + paradasVolta;
 }
 
+/** Minutos desde a época para um horário local da API (só serve para diferenças no mesmo fuso). */
+function minutosLocais({ date, time }) {
+  return Date.UTC(date[0], date[1] - 1, date[2], time[0], time[1]) / 60_000;
+}
+
+/** Duração total do trecho: tempo de voo + esperas nas conexões. */
+function duracaoTrechoMin(segments) {
+  let total = 0;
+  for (let i = 0; i < segments.length; i++) {
+    total += segments[i].duration;
+    if (i > 0) {
+      // Chegada e saída são no mesmo aeroporto, então a diferença local é a espera real.
+      total += minutosLocais(segments[i].departure) - minutosLocais(segments[i - 1].arrival);
+    }
+  }
+  return total;
+}
+
 function formatarDuracao(minutos) {
   const h = Math.floor(minutos / 60);
   const m = minutos % 60;
@@ -268,7 +289,8 @@ function precoPorPessoa(precoApi, tipoPreco) {
 
 function voosParaOpcoes(combo, results, tipoPreco) {
   const brutas = results.map((v) => {
-    const duracaoMin = v.flights.reduce((s, leg) => s + leg.duration, 0);
+    // A busca ida-e-volta só traz os trechos da ida; a volta é checada antes do alerta.
+    const duracaoMin = duracaoTrechoMin(v.flights);
     const precoApi = v.price;
     const porPessoa = precoPorPessoa(precoApi, tipoPreco);
     const precoPorPessoaArred = Math.round(porPessoa * 100) / 100;
@@ -290,12 +312,16 @@ function voosParaOpcoes(combo, results, tipoPreco) {
   return filtrarOpcoesValidas(brutas);
 }
 
-/** Remove preço inválido ou abaixo do mínimo de sanidade. */
+/** Remove preço inválido, abaixo do mínimo de sanidade ou ida longa demais. */
 function filtrarOpcoesValidas(opcoes) {
   const validas = [];
   let descartadas = 0;
 
   for (const o of opcoes) {
+    if (o.duracaoMinutos > CONFIG.duracaoMaxTrechoHoras * 60) {
+      opcoesLongasTotal += 1;
+      continue;
+    }
     if (!precoApiValido(o.precoApi)) {
       descartadas += 1;
       continue;
@@ -557,6 +583,50 @@ function filtrarViagensParaAlertar(opcoes, alertasAnteriores, alvo) {
   return paraAlertar.sort((a, b) => a.precoPorPessoa - b.precoPorPessoa);
 }
 
+/**
+ * A busca ida-e-volta não traz a volta, então para cada viagem a alertar faz uma
+ * busca só de ida no sentido contrário e exige um voo de volta dentro do limite
+ * de duração, numa das companhias da ida. Busca que falha não descarta a viagem.
+ */
+async function filtrarPorDuracaoDaVolta(viagens) {
+  const limiteMin = CONFIG.duracaoMaxTrechoHoras * 60;
+  const aprovadas = [];
+
+  for (const v of viagens) {
+    const rotulo = `volta ${v.destino}→${v.origem} ${v.dataVolta}`;
+    await sleep(CONFIG.pausaMs);
+    try {
+      const query = createQuery({
+        flights: [{ date: v.dataVolta, from_airport: v.destino, to_airport: v.origem }],
+        seat: CONFIG.cabine,
+        trip: "one-way",
+        passengers: criarPassageiros({ adultos: CONFIG.adultos, criancas: CONFIG.criancas, bebes: CONFIG.bebes }),
+        currency: CONFIG.moeda,
+      });
+      const voltas = (await buscarComRetry(query, rotulo))
+        .filter((r) => r.airlines.some((a) => v.companhias.includes(a)))
+        .map((r) => duracaoTrechoMin(r.flights));
+      const melhor = voltas.length ? Math.min(...voltas) : null;
+
+      if (melhor !== null && melhor <= limiteMin) {
+        v.duracaoVoltaTexto = formatarDuracao(melhor);
+        aprovadas.push(v);
+      } else {
+        console.log(
+          `  ✗ ${v.origem}→${v.destino} ida ${v.dataIda}: volta mais curta ` +
+            `${melhor !== null ? formatarDuracao(melhor) : "não encontrada"} (limite ${CONFIG.duracaoMaxTrechoHoras}h). Descartada.`,
+        );
+      }
+    } catch (err) {
+      console.log(`  ⚠ ${rotulo}: não deu para checar a duração (${err.message}). Mantida.`);
+      v.duracaoVoltaTexto = "não verificada";
+      aprovadas.push(v);
+    }
+  }
+
+  return aprovadas;
+}
+
 /** Gera link do Google Flights para a viagem. */
 function gerarLinkGoogleFlights(opcao) {
   const q = `Flights%20to%20${opcao.destino}%20from%20${opcao.origem}%20on%20${opcao.dataIda}%20through%20${opcao.dataVolta}`;
@@ -586,7 +656,7 @@ async function enviarEmailAlerta(viagens, alvo) {
     corpo += `${v.origem} → ${v.destino}\n`;
     corpo += `  Ida: ${v.dataIda} | Volta: ${v.dataVolta}\n`;
     corpo += `  Companhias: ${v.companhias.join(", ")}\n`;
-    corpo += `  Paradas: ${v.paradas} | Duração: ${v.duracaoTexto}\n`;
+    corpo += `  Paradas na ida: ${v.paradas} | Duração ida: ${v.duracaoTexto} | Volta mais curta: ${v.duracaoVoltaTexto}\n`;
     corpo += `  Preço por pessoa: R$ ${v.precoPorPessoa.toFixed(2)}\n`;
     corpo += `  Total para ${CONFIG.adultos} adultos: R$ ${(v.precoPorPessoa * CONFIG.adultos).toFixed(2)}\n`;
     corpo += `  ${link}\n\n`;
@@ -840,6 +910,7 @@ console.log(`  Recuperadas na repescagem: ${recuperadasRepescagem}`);
 console.log(`  Tempo total:        ${tempoTotalSeg}s`);
 console.log(`  Opções válidas:     ${todasOpcoes.length}`);
 console.log(`  Opções descartadas por preço inválido: ${opcoesDescartadasTotal}`);
+console.log(`  Opções descartadas por ida acima de ${CONFIG.duracaoMaxTrechoHoras}h: ${opcoesLongasTotal}`);
 console.log(
   `  Quedas suspeitas: ${sanidade.suspeitas} (${sanidade.confirmadas} confirmadas, ${sanidade.corrigidas} corrigidas/descartadas)`,
 );
@@ -896,7 +967,11 @@ if (alertar) {
   
   // Filtrar viagens abaixo do alvo
   const alertasAnteriores = await buscarAlertasAnteriores(todasOpcoes);
-  const viagensParaAlertar = filtrarViagensParaAlertar(todasOpcoes, alertasAnteriores, precoAlvoAtual);
+  const candidatas = filtrarViagensParaAlertar(todasOpcoes, alertasAnteriores, precoAlvoAtual);
+  if (candidatas.length > 0) {
+    console.log(`\nChecando a duração da volta de ${candidatas.length} viagem(ns)...`);
+  }
+  const viagensParaAlertar = await filtrarPorDuracaoDaVolta(candidatas);
   
   if (viagensParaAlertar.length === 0) {
     console.log("\nNenhuma viagem abaixo do alvo para alertar.");
